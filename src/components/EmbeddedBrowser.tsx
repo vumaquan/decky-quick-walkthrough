@@ -594,6 +594,7 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
   const bookmarkedRef = useRef<boolean>(Boolean(target.bookmarked));
   const zoomPctRef = useRef<number>(compact ? 75 : 85);
   const fitModeRef = useRef<boolean>(true);
+  const lastBoundsRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
   const isBrowserVisible = compact
     ? Boolean(qamVisible) && Boolean(titleViewActive) && !suspended && hostVisible
     : !suspended;
@@ -908,6 +909,7 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
               const syncBounds = () => {
                 if (!directPopup || disposed) return;
                 if (!isBrowserVisibleRef.current) {
+                  lastBoundsRef.current = null;
                   directPopup.SetVisible?.(false);
                   return;
                 }
@@ -917,6 +919,17 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
                   topAnchorRef.current
                 );
                 if (!mapped) return;
+                const prev = lastBoundsRef.current;
+                if (
+                  prev &&
+                  prev.x === mapped.x &&
+                  prev.y === mapped.y &&
+                  prev.w === mapped.w &&
+                  prev.h === mapped.h
+                ) {
+                  return;
+                }
+                lastBoundsRef.current = mapped;
                 directPopup.SetBounds?.(mapped.x, mapped.y, mapped.w, mapped.h);
                 directPopup.SetWindowStackingOrder?.(1);
               };
@@ -987,6 +1000,7 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
           const syncContainerBounds = () => {
             if (disposed) return;
             if (!isBrowserVisibleRef.current) {
+              lastBoundsRef.current = null;
               popup.SetVisible?.(false);
               return;
             }
@@ -995,10 +1009,20 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
               winStore,
               topAnchorRef.current
             );
-            if (mapped) {
-              origSetBounds(mapped.x, mapped.y, mapped.w, mapped.h);
-              popup.SetWindowStackingOrder?.(1);
+            if (!mapped) return;
+            const prev = lastBoundsRef.current;
+            if (
+              prev &&
+              prev.x === mapped.x &&
+              prev.y === mapped.y &&
+              prev.w === mapped.w &&
+              prev.h === mapped.h
+            ) {
+              return;
             }
+            lastBoundsRef.current = mapped;
+            origSetBounds(mapped.x, mapped.y, mapped.w, mapped.h);
+            popup.SetWindowStackingOrder?.(1);
           };
           syncBoundsRef.current = syncContainerBounds;
           popup.SetBounds = () => {
@@ -1068,8 +1092,15 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
     }
 
     const checkVisibility = () => {
-      const visible = !suspended && Boolean(qamVisible) && Boolean(titleViewActive) && isHostActuallyVisible(hostRef.current);
+      const visible =
+        !suspended &&
+        Boolean(qamVisible) &&
+        Boolean(titleViewActive) &&
+        isHostActuallyVisible(hostRef.current);
       setHostVisible((prev) => (prev === visible ? prev : visible));
+      if (visible && isBrowserVisibleRef.current) {
+        syncBoundsRef.current?.();
+      }
     };
 
     checkVisibility();
@@ -1113,16 +1144,37 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
     if (!popup) return;
     try {
       if (isBrowserVisible) {
+        lastBoundsRef.current = null;
         popup.SetWindowStackingOrder?.(1);
         syncBoundsRef.current?.();
         popup.SetVisible?.(true);
-        const tSync = window.setTimeout(() => {
-          if (isBrowserVisibleRef.current) {
-            syncBoundsRef.current?.();
+
+        // Track QAM slide-in / tab-switch CSS animations (~250-500ms) so BrowserView never freezes mid-slide
+        let rafId = 0;
+        const startTs = Date.now();
+        const trackSlide = () => {
+          if (!isBrowserVisibleRef.current) return;
+          syncBoundsRef.current?.();
+          if (Date.now() - startTs < 650) {
+            rafId = window.requestAnimationFrame(trackSlide);
           }
-        }, 60);
-        return () => window.clearTimeout(tSync);
+        };
+        rafId = window.requestAnimationFrame(trackSlide);
+
+        const timers = [60, 180, 360, 600, 900].map((delay) =>
+          window.setTimeout(() => {
+            if (isBrowserVisibleRef.current) {
+              syncBoundsRef.current?.();
+            }
+          }, delay)
+        );
+
+        return () => {
+          if (rafId) window.cancelAnimationFrame(rafId);
+          for (const t of timers) window.clearTimeout(t);
+        };
       } else {
+        lastBoundsRef.current = null;
         popup.SetVisible?.(false);
         popup.SetFocus?.(false);
       }
@@ -1134,9 +1186,12 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
 
   // Re-sync BrowserView bounds immediately whenever chrome auto-hide changes height
   useEffect(() => {
-    if (!compact || suspended) return;
+    if (!compact || suspended || !isBrowserVisibleRef.current) return;
+    lastBoundsRef.current = null;
     syncBoundsRef.current?.();
-    const t = window.setTimeout(() => syncBoundsRef.current?.(), 60);
+    const t = window.setTimeout(() => {
+      if (isBrowserVisibleRef.current) syncBoundsRef.current?.();
+    }, 60);
     return () => window.clearTimeout(t);
   }, [compact, suspended, chromeHidden]);
 
