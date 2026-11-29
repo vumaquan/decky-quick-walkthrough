@@ -12,7 +12,7 @@ A **Decky Loader** plugin by **maQuan** for Steam Deck / SteamOS Gaming Mode tha
 3. Open the **Developer** section in Decky Settings.
 4. Choose **Install Plugin from URL** and paste the latest ZIP link from the [Releases](https://github.com/vumaquan/decky-quick-walkthrough/releases) page:
    ```text
-   https://github.com/vumaquan/decky-quick-walkthrough/releases/download/v1.4.2/decky-quick-walkthrough-v1.4.2.zip
+   https://github.com/vumaquan/decky-quick-walkthrough/releases/download/v1.4.3/decky-quick-walkthrough-v1.4.3.zip
    ```
 5. Confirm installation — **Quick Walkthrough** will appear immediately in your Decky plugin list.
 

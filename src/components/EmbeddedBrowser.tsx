@@ -376,6 +376,49 @@ async function safeGetBrowserId(win: any): Promise<number | undefined> {
   return undefined;
 }
 
+function isHostActuallyVisible(el: HTMLElement | null): boolean {
+  if (!el || !el.isConnected) return false;
+  const doc = el.ownerDocument;
+  const win = doc?.defaultView;
+  if (!doc || doc.hidden) return false;
+
+  if (el.getClientRects().length === 0) return false;
+  const rect = el.getBoundingClientRect();
+  if (rect.width < 30 || rect.height < 30) return false;
+
+  const vw = Number(win?.innerWidth || doc.documentElement?.clientWidth || 0);
+  const vh = Number(win?.innerHeight || doc.documentElement?.clientHeight || 0);
+  if (vw > 0 && (rect.right <= 20 || rect.left >= vw - 20)) return false;
+  if (vh > 0 && (rect.bottom <= 20 || rect.top >= vh - 20)) return false;
+
+  let cur: HTMLElement | null = el;
+  while (cur && cur !== doc.documentElement) {
+    const cs = win?.getComputedStyle?.(cur);
+    if (cs) {
+      if (
+        cs.display === "none" ||
+        cs.visibility === "hidden" ||
+        cs.visibility === "collapse" ||
+        parseFloat(cs.opacity || "1") <= 0.05
+      ) {
+        return false;
+      }
+    }
+    cur = cur.parentElement;
+  }
+
+  if (typeof doc.elementFromPoint === "function" && vw > 0 && vh > 0) {
+    const cx = Math.min(Math.max(rect.left + rect.width * 0.5, 1), vw - 2);
+    const cy = Math.min(Math.max(rect.top + Math.min(rect.height * 0.4, 140), 1), vh - 2);
+    const hit = doc.elementFromPoint(cx, cy);
+    if (hit && !el.contains(hit) && !hit.contains(el)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 function computeQamScreenRect(
   el: HTMLElement | null,
   winStore: any,
@@ -504,7 +547,7 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
   headerLeft,
   onProgressSaved,
 }) => {
-  const { qamChromeHidden, settings } = useSharedStore();
+  const { qamChromeHidden, titleViewActive, settings } = useSharedStore();
   const s = getStrings(settings.language);
   const sRef = useRef(s);
   sRef.current = s;
@@ -513,6 +556,7 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
   adblockEnabledRef.current = adblockEnabled;
   const chromeHidden = compact && qamChromeHidden;
   const qamVisible = useQuickAccessVisible();
+  const [hostVisible, setHostVisible] = useState<boolean>(!compact);
   const initialUrl =
     resolveGuideUrl(target.source, target.guide_id, target.guide_url) ||
     `https://www.google.com/search?q=${encodeURIComponent(
@@ -550,6 +594,11 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
   const bookmarkedRef = useRef<boolean>(Boolean(target.bookmarked));
   const zoomPctRef = useRef<number>(compact ? 75 : 85);
   const fitModeRef = useRef<boolean>(true);
+  const isBrowserVisible = compact
+    ? Boolean(qamVisible) && Boolean(titleViewActive) && !suspended && hostVisible
+    : !suspended;
+  const isBrowserVisibleRef = useRef<boolean>(isBrowserVisible);
+  isBrowserVisibleRef.current = isBrowserVisible;
 
   useEffect(() => {
     targetRef.current = target;
@@ -708,10 +757,14 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
 
     const bindPopupEvents = (popup: any, ownerCreated?: any) => {
       if (!popup) return;
-      popup.SetWindowStackingOrder?.(1);
       popup.EnableSteamInput?.();
       popup.SetTouchGesturesToCancel?.([]);
-      popup.SetVisible?.((compact ? Boolean(qamVisible) : true) && !suspended);
+      popup.SetVisible?.(isBrowserVisibleRef.current);
+      if (isBrowserVisibleRef.current) {
+        popup.SetWindowStackingOrder?.(1);
+      } else {
+        popup.SetFocus?.(false);
+      }
       if (typeof popup.on === "function") {
         popup.on("start-loading", () => {
           if (disposed) return;
@@ -721,7 +774,11 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
         popup.on("finished-request", (url: string) => {
           if (disposed) return;
           setLoading(false);
-          popup.SetWindowStackingOrder?.(1);
+          if (isBrowserVisibleRef.current) {
+            popup.SetWindowStackingOrder?.(1);
+          } else {
+            popup.SetVisible?.(false);
+          }
           if (url && !url.startsWith("data:") && url !== "about:blank") {
             currentUrlRef.current = url;
             if (!isTranslatedUrl(url)) {
@@ -850,6 +907,10 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
 
               const syncBounds = () => {
                 if (!directPopup || disposed) return;
+                if (!isBrowserVisibleRef.current) {
+                  directPopup.SetVisible?.(false);
+                  return;
+                }
                 const mapped = computeQamScreenRect(
                   hostRef.current,
                   winStore,
@@ -925,6 +986,10 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
           const origSetBounds = popup.SetBounds.bind(popup);
           const syncContainerBounds = () => {
             if (disposed) return;
+            if (!isBrowserVisibleRef.current) {
+              popup.SetVisible?.(false);
+              return;
+            }
             const mapped = computeQamScreenRect(
               hostRef.current,
               winStore,
@@ -994,10 +1059,52 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
     applyPageZoomAndFit(pageTitleRef.current, zoomPct, fitMode, adblockEnabled);
   }, [zoomPct, fitMode, adblockEnabled]);
 
-  // Sync BrowserView visibility with QAM state and overlay drawer state
-  const hostDocHidden = Boolean(hostRef.current?.ownerDocument?.hidden);
-  const isBrowserVisible =
-    (compact ? Boolean(qamVisible) || !hostDocHidden : true) && !suspended;
+  // Track real DOM & viewport visibility in QAM so switching to Notifications, Decky list,
+  // another plugin, or any other Steam QAM tab immediately hides the native BrowserView.
+  useEffect(() => {
+    if (!compact) {
+      setHostVisible(true);
+      return;
+    }
+
+    const checkVisibility = () => {
+      const visible = !suspended && Boolean(qamVisible) && Boolean(titleViewActive) && isHostActuallyVisible(hostRef.current);
+      setHostVisible((prev) => (prev === visible ? prev : visible));
+    };
+
+    checkVisibility();
+    const tEarly = window.setTimeout(checkVisibility, 60);
+
+    const el = hostRef.current;
+    const doc = el?.ownerDocument || document;
+    let io: IntersectionObserver | null = null;
+    if (el && typeof IntersectionObserver !== "undefined") {
+      io = new IntersectionObserver(checkVisibility, { threshold: [0, 0.1] });
+      io.observe(el);
+    }
+
+    const onDomActivity = () => {
+      window.setTimeout(checkVisibility, 25);
+    };
+    doc.addEventListener("pointerdown", onDomActivity, true);
+    doc.addEventListener("click", onDomActivity, true);
+    doc.addEventListener("focusin", onDomActivity, true);
+    doc.addEventListener("visibilitychange", checkVisibility);
+
+    const poll = window.setInterval(checkVisibility, 150);
+
+    return () => {
+      window.clearTimeout(tEarly);
+      window.clearInterval(poll);
+      io?.disconnect();
+      doc.removeEventListener("pointerdown", onDomActivity, true);
+      doc.removeEventListener("click", onDomActivity, true);
+      doc.removeEventListener("focusin", onDomActivity, true);
+      doc.removeEventListener("visibilitychange", checkVisibility);
+    };
+  }, [compact, suspended, qamVisible, titleViewActive, mountSettled]);
+
+  // Sync BrowserView visibility with QAM state, Decky active plugin, and overlay drawer state
   useEffect(() => {
     const popup =
       popupRef.current ||
@@ -1008,11 +1115,21 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
       if (isBrowserVisible) {
         popup.SetWindowStackingOrder?.(1);
         syncBoundsRef.current?.();
+        popup.SetVisible?.(true);
+        const tSync = window.setTimeout(() => {
+          if (isBrowserVisibleRef.current) {
+            syncBoundsRef.current?.();
+          }
+        }, 60);
+        return () => window.clearTimeout(tSync);
+      } else {
+        popup.SetVisible?.(false);
+        popup.SetFocus?.(false);
       }
-      popup.SetVisible?.(isBrowserVisible);
     } catch {
       // ignore
     }
+    return undefined;
   }, [isBrowserVisible, chromeHidden]);
 
   // Re-sync BrowserView bounds immediately whenever chrome auto-hide changes height

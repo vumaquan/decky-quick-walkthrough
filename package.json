@@ -1,6 +1,6 @@
 {
   "name": "decky-quick-walkthrough",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "Quickly search, translate, ad-block, read, and bookmark game walkthroughs directly inside SteamOS via Decky Loader.",
   "repository": "https://github.com/vumaquan/decky-quick-walkthrough",
   "type": "module",
