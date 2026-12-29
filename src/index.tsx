@@ -9,10 +9,10 @@ import { FullReaderPage } from "./pages/FullReaderPage";
 import { setQamTab, setTitleViewActive, useSharedStore } from "./state";
 
 const HeaderTabBar: FC = () => {
-  const { activeTab, qamChromeHidden, settings } = useSharedStore();
+  const { activeTab, qamChromeHidden, readerInitError, settings } = useSharedStore();
   const s = getStrings(settings.language);
   const barRef = useRef<HTMLDivElement | null>(null);
-  const shouldHideHeader = qamChromeHidden && activeTab === "reader";
+  const shouldHideHeader = qamChromeHidden && activeTab === "reader" && !readerInitError;
 
   useEffect(() => {
     setTitleViewActive(true);

@@ -81,6 +81,7 @@ interface SharedStore {
   activeTab: QamTab;
   qamChromeHidden: boolean;
   titleViewActive: boolean;
+  readerInitError: boolean;
   settings: PluginSettings;
   savedGames: SavedGameEntry[];
 }
@@ -91,6 +92,7 @@ let store: SharedStore = {
   activeTab: initialTarget ? "reader" : "library",
   qamChromeHidden: Boolean(initialTarget),
   titleViewActive: true,
+  readerInitError: false,
   settings: { ...DEFAULT_SETTINGS },
   savedGames: loadLocalSavedGames(),
 };
@@ -122,6 +124,16 @@ export function setTitleViewActive(active: boolean): void {
   notify();
 }
 
+export function setReaderInitError(hasError: boolean): void {
+  if (store.readerInitError === hasError) return;
+  store = {
+    ...store,
+    readerInitError: hasError,
+    ...(hasError ? { qamChromeHidden: false } : {}),
+  };
+  notify();
+}
+
 export function setActiveReaderTarget(target: ActiveReaderTarget | null): void {
   persistLastTarget(target);
   store = {
@@ -129,6 +141,7 @@ export function setActiveReaderTarget(target: ActiveReaderTarget | null): void {
     activeTarget: target,
     targetLoadVersion: store.targetLoadVersion + 1,
     qamChromeHidden: Boolean(target),
+    readerInitError: false,
   };
   notify();
 }

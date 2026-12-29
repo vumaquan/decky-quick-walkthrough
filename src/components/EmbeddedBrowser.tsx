@@ -8,6 +8,8 @@ import {
   Router,
   Spinner,
   findModuleChild,
+  findSP,
+  getGamepadNavigationTrees,
   mainBrowserClasses,
 } from "@decky/ui";
 import { FC, ReactNode, useCallback, useEffect, useRef, useState } from "react";
@@ -36,6 +38,7 @@ import { getStrings } from "../i18n";
 import {
   patchActiveReaderMeta,
   setQamChromeHidden,
+  setReaderInitError,
   upsertLocalSavedGame,
   useSharedStore,
 } from "../state";
@@ -51,20 +54,73 @@ interface BrowserContainerProps {
   autoFocus?: boolean;
 }
 
-const SteamBrowserContainer: FC<BrowserContainerProps> | undefined = findModuleChild(
-  (mod) => {
-    if (typeof mod !== "object" || !mod) return undefined;
-    for (const prop in mod) {
-      if (typeof mod[prop] === "function") {
-        const fnStr = mod[prop].toString();
-        if (fnStr.includes("displayURLBar") && fnStr.includes("BExternalTriggeredLoad()")) {
-          return mod[prop];
+let cachedBrowserContainer: FC<BrowserContainerProps> | undefined;
+
+function unwrapReactComponentFn(candidate: any): ((...args: any[]) => any) | null {
+  if (typeof candidate === "function") return candidate;
+  if (candidate && typeof candidate === "object") {
+    if (typeof candidate.type === "function") return candidate.type;
+    if (typeof candidate.render === "function") return candidate.render;
+    if (candidate.type && typeof candidate.type.render === "function") {
+      return candidate.type.render;
+    }
+  }
+  return null;
+}
+
+function getSteamBrowserContainer(): FC<BrowserContainerProps> | undefined {
+  if (cachedBrowserContainer) return cachedBrowserContainer;
+  try {
+    const found = findModuleChild((mod) => {
+      if (typeof mod !== "object" || !mod) return undefined;
+      for (const prop in mod) {
+        let val: any;
+        try {
+          val = mod[prop];
+        } catch {
+          continue;
+        }
+        const fn = unwrapReactComponentFn(val);
+        if (!fn) continue;
+        const fnStr = fn.toString();
+        if (
+          fnStr.includes("displayURLBar") &&
+          (fnStr.includes("BExternalTriggeredLoad") ||
+            fnStr.includes("hideForModals") ||
+            fnStr.includes("BrowserContainer") ||
+            fnStr.includes("MainBrowserContainer"))
+        ) {
+          return val;
         }
       }
+      return undefined;
+    });
+    if (found) {
+      cachedBrowserContainer = found;
     }
+    return found;
+  } catch {
     return undefined;
   }
-);
+}
+
+function getQuickAccessWindow(): any {
+  try {
+    const navTrees = getGamepadNavigationTrees();
+    if (Array.isArray(navTrees)) {
+      const qaTree = navTrees.find(
+        (tree: any) => tree?.id === "QuickAccess-NA" || tree?.m_ID === "QuickAccess-NA"
+      );
+      const win =
+        qaTree?.m_Root?.m_element?.ownerDocument?.defaultView ||
+        qaTree?.Root?.Element?.ownerDocument?.defaultView;
+      if (win) return win;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
 
 function cleanGuideTitle(rawTitle: string): string {
   return (rawTitle || "")
@@ -356,24 +412,47 @@ async function applyPageZoomAndFit(
 
 async function safeGetBrowserId(win: any): Promise<number | undefined> {
   const browserApi = win?.SteamClient?.Browser;
-  const fn = browserApi?.GetBrowserID;
-  if (typeof fn !== "function") return undefined;
-  try {
-    const res = await Promise.resolve(fn.call(browserApi));
-    if (typeof res === "number" && res > 0) return res;
-    if (res && typeof res.m_nBrowserID === "number" && res.m_nBrowserID > 0) {
-      return res.m_nBrowserID;
+  if (!browserApi) return undefined;
+  for (const methodName of ["GetBrowserID", "GetSteamBrowserID"] as const) {
+    const fn = browserApi[methodName];
+    if (typeof fn !== "function") continue;
+    try {
+      const res = await Promise.resolve(fn.call(browserApi));
+      if (typeof res === "number" && res > 0) return res;
+      if (res && typeof res.m_nBrowserID === "number" && res.m_nBrowserID > 0) {
+        return res.m_nBrowserID;
+      }
+      if (res && typeof res.browserID === "number" && res.browserID > 0) {
+        return res.browserID;
+      }
+      if (res && typeof res.nBrowserID === "number" && res.nBrowserID > 0) {
+        return res.nBrowserID;
+      }
+    } catch {
+      // ignore
     }
-    if (res && typeof res.browserID === "number" && res.browserID > 0) {
-      return res.browserID;
-    }
-    if (res && typeof res.nBrowserID === "number" && res.nBrowserID > 0) {
-      return res.nBrowserID;
-    }
-  } catch {
-    // ignore
   }
   return undefined;
+}
+
+function getMainBrowserWindow(winStore: any): any {
+  const mainInst: any =
+    winStore?.GamepadUIMainWindowInstance || winStore?.MainWindowInstance;
+  const spWin = (() => {
+    try {
+      return findSP?.();
+    } catch {
+      return undefined;
+    }
+  })();
+  return (
+    mainInst?.BrowserWindow ||
+    mainInst?.m_BrowserWindow ||
+    winStore?.MainWindowInstance?.BrowserWindow ||
+    winStore?.MainWindowInstance?.m_BrowserWindow ||
+    spWin ||
+    undefined
+  );
 }
 
 function isHostActuallyVisible(el: HTMLElement | null): boolean {
@@ -447,8 +526,14 @@ function computeQamScreenRect(
 
   const mainInst: any =
     winStore?.GamepadUIMainWindowInstance || winStore?.MainWindowInstance;
-  const mWin: any = mainInst?.BrowserWindow;
-  const altWin: any = winStore?.MainWindowInstance?.BrowserWindow;
+  const mWin: any = getMainBrowserWindow(winStore);
+  const altWin: any =
+    winStore?.MainWindowInstance?.BrowserWindow ||
+    winStore?.MainWindowInstance?.m_BrowserWindow;
+  const popupMgr: any =
+    (window as any).g_PopupManager ||
+    hWin?.g_PopupManager ||
+    mWin?.g_PopupManager;
 
   const hInnerW = Number(hWin?.innerWidth || doc?.documentElement?.clientWidth || 0);
   const hInnerH = Number(hWin?.innerHeight || doc?.documentElement?.clientHeight || 0);
@@ -465,7 +550,7 @@ function computeQamScreenRect(
   } else if (mOuterW > hInnerW + 100) {
     screenW = mOuterW;
   } else {
-    const popups: any[] = (window as any).g_PopupManager?.GetPopups?.() || [];
+    const popups: any[] = popupMgr?.GetPopups?.() || [];
     for (const pop of popups) {
       const pw = Number(pop?.m_popup?.innerWidth || 0);
       if (pw > hInnerW + 100 && pw < hInnerW * 4.5) {
@@ -491,7 +576,7 @@ function computeQamScreenRect(
     }
   }
 
-  const hPopup = (window as any).g_PopupManager?.GetPopupForWindow?.(hWin);
+  const hPopup = popupMgr?.GetPopupForWindow?.(hWin);
   const dimLeft = Number(hPopup?.m_rgParams?.dimensions?.left || 0);
   const dimTop = Number(hPopup?.m_rgParams?.dimensions?.top || 0);
   const winScreenX = Number(hWin?.screenX ?? hWin?.screenLeft ?? 0);
@@ -556,6 +641,9 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
   adblockEnabledRef.current = adblockEnabled;
   const chromeHidden = compact && qamChromeHidden;
   const qamVisible = useQuickAccessVisible();
+  const [hasActivated, setHasActivated] = useState<boolean>(!compact || Boolean(qamVisible));
+  const [retryNonce, setRetryNonce] = useState<number>(0);
+  const initAutoRetriedRef = useRef<boolean>(false);
   const [hostVisible, setHostVisible] = useState<boolean>(!compact);
   const initialUrl =
     resolveGuideUrl(target.source, target.guide_id, target.guide_url) ||
@@ -564,9 +652,16 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
     )}`;
 
   const [browserObj, setBrowserObj] = useState<any>(null);
+  const [browserContainerComp, setBrowserContainerComp] = useState<
+    FC<BrowserContainerProps> | undefined
+  >(() => getSteamBrowserContainer());
   const [directPopupReady, setDirectPopupReady] = useState<boolean>(false);
   const [mountSettled, setMountSettled] = useState<boolean>(!compact);
-  const [initError, setInitError] = useState<string | null>(null);
+  const [initError, setInitErrorState] = useState<string | null>(null);
+  const setInitError = useCallback((err: string | null) => {
+    setInitErrorState(err);
+    setReaderInitError(Boolean(err));
+  }, []);
   const [currentUrl, setCurrentUrl] = useState<string>(initialUrl);
   const [pageTitle, setPageTitle] = useState<string>(
     target.guide_title || target.game_name
@@ -739,15 +834,32 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
     []
   );
 
+  useEffect(() => {
+    if (!compact || qamVisible) {
+      setHasActivated(true);
+    }
+    if (compact && qamVisible && initError && !initAutoRetriedRef.current) {
+      initAutoRetriedRef.current = true;
+      setInitError(null);
+      setRetryNonce((n) => n + 1);
+    }
+  }, [compact, qamVisible, initError, setInitError]);
+
+  useEffect(() => {
+    initAutoRetriedRef.current = false;
+  }, [loadKey]);
+
   // Brief settle for slide-in animations before mounting SteamBrowserContainer
   useEffect(() => {
     setMountSettled(false);
     const timer = window.setTimeout(() => setMountSettled(true), compact ? 350 : 250);
     return () => window.clearTimeout(timer);
-  }, [compact, loadKey]);
+  }, [compact, loadKey, retryNonce]);
 
   // Create and manage SteamOS Chromium BrowserView bound to the host window (QAM popup vs MainWindow)
   useEffect(() => {
+    if (!hasActivated) return;
+
     let disposed = false;
     let created: any = null;
     let directPopup: any = null;
@@ -852,65 +964,198 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
       }
     };
 
+    const attachDirectPopup = (
+      popup: any,
+      startUrl: string,
+      winStore: any,
+      ownerCreated?: any,
+      usedBvApi?: any
+    ) => {
+      if (usedBvApi) {
+        directPopup = popup;
+        bvApiUsed = usedBvApi;
+      }
+      browserRef.current = ownerCreated || null;
+      popupRef.current = popup;
+      setBrowserObj(null);
+      setDirectPopupReady(true);
+      setInitError(null);
+
+      const syncBounds = () => {
+        if (!popup || disposed) return;
+        if (!isBrowserVisibleRef.current) {
+          lastBoundsRef.current = null;
+          popup.SetVisible?.(false);
+          return;
+        }
+        const mapped = computeQamScreenRect(
+          hostRef.current,
+          winStore,
+          topAnchorRef.current
+        );
+        if (!mapped) return;
+        const prev = lastBoundsRef.current;
+        if (
+          prev &&
+          prev.x === mapped.x &&
+          prev.y === mapped.y &&
+          prev.w === mapped.w &&
+          prev.h === mapped.h
+        ) {
+          return;
+        }
+        lastBoundsRef.current = mapped;
+        popup.SetBounds?.(mapped.x, mapped.y, mapped.w, mapped.h);
+        popup.SetWindowStackingOrder?.(1);
+      };
+      syncBoundsRef.current = syncBounds;
+
+      bindPopupEvents(popup, ownerCreated);
+      syncBounds();
+      (ownerCreated || popup).LoadURL?.(startUrl);
+      persistCurrentPage(startUrl, pageTitleRef.current);
+
+      for (const delay of [80, 220, 450, 850, 1400]) {
+        timers.push(window.setTimeout(syncBounds, delay));
+      }
+      if (typeof ResizeObserver !== "undefined" && hostRef.current) {
+        resizeObs = new ResizeObserver(syncBounds);
+        resizeObs.observe(hostRef.current);
+      }
+      const doc = hostRef.current?.ownerDocument;
+      if (doc) {
+        doc.addEventListener("scroll", syncBounds, true);
+        removeScrollListener = () =>
+          doc.removeEventListener("scroll", syncBounds, true);
+      }
+    };
+
     const initBrowser = async () => {
       try {
-        const hostWin: any = hostRef.current?.ownerDocument?.defaultView || window;
-        const winStore = Router.WindowStore;
+        const winStore: any = Router.WindowStore;
+        const qaWin = getQuickAccessWindow();
+        const hostWin: any = hostRef.current?.ownerDocument?.defaultView || qaWin || window;
+        const mainWin = getMainBrowserWindow(winStore);
         const startUrl = currentUrlRef.current || initialUrl;
 
-        // In QAM (compact), QAM lives inside a separate QuickAccess popup window.
-        // Attach BrowserView to QAM's own parentPopupBrowserID and sync bounds directly.
-        if (compact) {
-          const popupMgr = (window as any).g_PopupManager;
-          const hostPopup = popupMgr?.GetPopupForWindow?.(hostWin);
-          let hostBrowserId: number | undefined =
-            hostPopup?.m_rgParams?.target_browser?.m_nBrowserID;
-          if (!hostBrowserId) {
-            hostBrowserId = await safeGetBrowserId(hostWin);
-          }
-          if (!hostBrowserId) {
-            hostBrowserId = await safeGetBrowserId(window);
-          }
+        const popupMgr =
+          (window as any).g_PopupManager ||
+          hostWin?.g_PopupManager ||
+          qaWin?.g_PopupManager ||
+          mainWin?.g_PopupManager;
 
-          const bvApi =
-            hostWin?.SteamClient?.BrowserView ||
-            (window as any).SteamClient?.BrowserView;
+        let hostPopup =
+          popupMgr?.GetPopupForWindow?.(hostWin) ||
+          popupMgr?.GetPopupForWindow?.(qaWin);
+        if (!hostPopup && typeof popupMgr?.GetPopups === "function") {
+          const popups: any[] = popupMgr.GetPopups() || [];
+          hostPopup =
+            popups.find((p) => p?.m_popup === hostWin || p?.m_popup === qaWin) ||
+            popups.find((p) =>
+              String(p?.m_strName || p?.m_rgParams?.m_strName || "")
+                .toLowerCase()
+                .includes("quickaccess")
+            );
+        }
 
-          if (hostBrowserId && bvApi && typeof bvApi.Create === "function") {
-            let p: any = null;
+        const bvApi =
+          hostWin?.SteamClient?.BrowserView ||
+          qaWin?.SteamClient?.BrowserView ||
+          (window as any).SteamClient?.BrowserView ||
+          mainWin?.SteamClient?.BrowserView;
+
+        let hostBrowserId: number | undefined =
+          hostPopup?.m_rgParams?.target_browser?.m_nBrowserID ||
+          hostPopup?.m_rgParams?.parent_container_popup_id;
+        if (!hostBrowserId) hostBrowserId = await safeGetBrowserId(hostWin);
+        if (!hostBrowserId && qaWin && qaWin !== hostWin) {
+          hostBrowserId = await safeGetBrowserId(qaWin);
+        }
+        if (!hostBrowserId) hostBrowserId = await safeGetBrowserId(window);
+
+        const tryCreateDirectBv = (withParentId: boolean): boolean => {
+          if (!bvApi || typeof bvApi.Create !== "function") return false;
+          if (withParentId && !hostBrowserId) return false;
+          let p: any = null;
+          try {
+            p = bvApi.Create.call(bvApi, {
+              ...(withParentId && hostBrowserId
+                ? { parentPopupBrowserID: hostBrowserId }
+                : {}),
+              strInitialURL: startUrl,
+              ...(fitMode ? { strUserAgentOverride: MOBILE_UA } : {}),
+            });
+          } catch (bvErr) {
+            console.warn("Direct BrowserView.Create failed, falling back:", bvErr);
+            p = null;
+          }
+          if (disposed) {
             try {
-              p = bvApi.Create.call(bvApi, {
-                parentPopupBrowserID: hostBrowserId,
-                strInitialURL: startUrl,
-                ...(fitMode ? { strUserAgentOverride: MOBILE_UA } : {}),
-              });
-            } catch (bvErr) {
-              console.warn("Direct QAM BrowserView.Create failed, falling back:", bvErr);
-              p = null;
+              p?.SetVisible?.(false);
+              bvApi.Destroy?.call(bvApi, p);
+            } catch {
+              // ignore
             }
-            if (disposed) {
-              try {
-                p?.SetVisible?.(false);
-                bvApi.Destroy?.call(bvApi, p);
-              } catch {
-                // ignore
-              }
+            return true;
+          }
+          if (!p) return false;
+          attachDirectPopup(p, startUrl, winStore, undefined, bvApi);
+          return true;
+        };
+
+        // Path 1 (QAM preferred): attach BrowserView directly to QAM's own parentPopupBrowserID
+        if (compact && tryCreateDirectBv(true)) {
+          return;
+        }
+
+        // Path 2: WindowStore CreateBrowserView (works with or without SteamBrowserContainer!)
+        const winInstCandidates: any[] = [
+          winStore?.GamepadUIMainWindowInstance,
+          winStore?.GetWindowInstanceFromWindow?.(hostWin),
+          winStore?.GetWindowInstanceFromWindow?.(qaWin),
+          winStore?.MainWindowInstance,
+          ...(Array.isArray(winStore?.WindowInstances) ? winStore.WindowInstances : []),
+        ].filter(Boolean);
+        const winInst = winInstCandidates.find(
+          (w) => typeof w?.CreateBrowserView === "function"
+        );
+
+        if (winInst) {
+          created = winInst.CreateBrowserView("QuickWalkthrough", {
+            strInitialURL: startUrl,
+            ...(fitMode ? { strUserAgentOverride: MOBILE_UA } : {}),
+          });
+          if (disposed) {
+            const p = created?.GetBrowser?.() || created?.m_browserView;
+            p?.SetVisible?.(false);
+            created?.Destroy?.();
+            return;
+          }
+          const popup = created?.GetBrowser?.() || created?.m_browserView;
+          const resolvedContainer = getSteamBrowserContainer();
+          if (resolvedContainer) {
+            setBrowserContainerComp(() => resolvedContainer);
+          }
+
+          if (created && popup) {
+            // If SteamBrowserContainer isn't matched (e.g. Steam UI update), render directly via SetBounds!
+            if (!resolvedContainer) {
+              attachDirectPopup(popup, startUrl, winStore, created);
               return;
             }
-            if (p) {
-              directPopup = p;
-              bvApiUsed = bvApi;
-              popupRef.current = p;
-              browserRef.current = null;
-              setBrowserObj(null);
-              setDirectPopupReady(true);
-              setInitError(null);
 
-              const syncBounds = () => {
-                if (!directPopup || disposed) return;
+            browserRef.current = created;
+            popupRef.current = popup;
+
+            // Intercept SteamBrowserContainer's SetBounds in QAM so MainWindow-attached BrowserView
+            // always uses hostRef's true DOM bounds (never stale unmapped rects) & never covers top toolbars.
+            if (compact && typeof popup.SetBounds === "function") {
+              const origSetBounds = popup.SetBounds.bind(popup);
+              const syncContainerBounds = () => {
+                if (disposed) return;
                 if (!isBrowserVisibleRef.current) {
                   lastBoundsRef.current = null;
-                  directPopup.SetVisible?.(false);
+                  popup.SetVisible?.(false);
                   return;
                 }
                 const mapped = computeQamScreenRect(
@@ -930,120 +1175,45 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
                   return;
                 }
                 lastBoundsRef.current = mapped;
-                directPopup.SetBounds?.(mapped.x, mapped.y, mapped.w, mapped.h);
-                directPopup.SetWindowStackingOrder?.(1);
+                origSetBounds(mapped.x, mapped.y, mapped.w, mapped.h);
+                popup.SetWindowStackingOrder?.(1);
               };
-              syncBoundsRef.current = syncBounds;
-
-              bindPopupEvents(p);
-              syncBounds();
-              p.LoadURL?.(startUrl);
-              persistCurrentPage(startUrl, pageTitleRef.current);
-
-              for (const delay of [80, 220, 450, 850, 1400]) {
-                timers.push(window.setTimeout(syncBounds, delay));
+              syncBoundsRef.current = syncContainerBounds;
+              popup.SetBounds = () => {
+                syncContainerBounds();
+              };
+              for (const delay of [60, 180, 380, 750, 1300]) {
+                timers.push(window.setTimeout(syncContainerBounds, delay));
               }
               if (typeof ResizeObserver !== "undefined" && hostRef.current) {
-                resizeObs = new ResizeObserver(syncBounds);
+                resizeObs = new ResizeObserver(syncContainerBounds);
                 resizeObs.observe(hostRef.current);
               }
-              const doc = hostRef.current?.ownerDocument;
-              if (doc) {
-                doc.addEventListener("scroll", syncBounds, true);
-                removeScrollListener = () =>
-                  doc.removeEventListener("scroll", syncBounds, true);
-              }
-              return;
             }
+
+            setDirectPopupReady(false);
+            setBrowserObj(created);
+            setInitError(null);
+
+            bindPopupEvents(popup, created);
+            created.LoadURL?.(startUrl);
+            persistCurrentPage(startUrl, pageTitleRef.current);
+            return;
           }
         }
 
-        // Fullscreen / SteamBrowserContainer path (GamepadUIMainWindowInstance)
-        if (!SteamBrowserContainer) {
+        // Path 3: Last-resort direct BrowserView.Create even without parentPopupBrowserID
+        if (tryCreateDirectBv(false)) {
+          return;
+        }
+
+        if (!getSteamBrowserContainer() && !winInst && !bvApi) {
           setInitError(sRef.current.errBrowserContainerUnavailable);
-          return;
-        }
-
-        const winInst =
-          winStore?.GamepadUIMainWindowInstance ||
-          winStore?.GetWindowInstanceFromWindow?.(hostWin) ||
-          winStore?.MainWindowInstance;
-
-        if (!winInst || typeof winInst.CreateBrowserView !== "function") {
+        } else if (!winInst) {
           setInitError(sRef.current.errCreateBrowserViewUnavailable);
-          return;
-        }
-
-        created = winInst.CreateBrowserView("QuickWalkthrough", {
-          strInitialURL: startUrl,
-          ...(fitMode ? { strUserAgentOverride: MOBILE_UA } : {}),
-        });
-        if (disposed) {
-          const p = created?.GetBrowser?.() || created?.m_browserView;
-          p?.SetVisible?.(false);
-          created?.Destroy?.();
-          return;
-        }
-        if (!created) {
+        } else {
           setInitError(sRef.current.errCreateBrowserViewFailed);
-          return;
         }
-
-        browserRef.current = created;
-        const popup = created.GetBrowser?.() || created.m_browserView;
-        popupRef.current = popup;
-
-        // Intercept SteamBrowserContainer's SetBounds in QAM so MainWindow-attached BrowserView
-        // always uses hostRef's true DOM bounds (never stale unmapped rects) & never covers top toolbars.
-        if (compact && popup && typeof popup.SetBounds === "function") {
-          const origSetBounds = popup.SetBounds.bind(popup);
-          const syncContainerBounds = () => {
-            if (disposed) return;
-            if (!isBrowserVisibleRef.current) {
-              lastBoundsRef.current = null;
-              popup.SetVisible?.(false);
-              return;
-            }
-            const mapped = computeQamScreenRect(
-              hostRef.current,
-              winStore,
-              topAnchorRef.current
-            );
-            if (!mapped) return;
-            const prev = lastBoundsRef.current;
-            if (
-              prev &&
-              prev.x === mapped.x &&
-              prev.y === mapped.y &&
-              prev.w === mapped.w &&
-              prev.h === mapped.h
-            ) {
-              return;
-            }
-            lastBoundsRef.current = mapped;
-            origSetBounds(mapped.x, mapped.y, mapped.w, mapped.h);
-            popup.SetWindowStackingOrder?.(1);
-          };
-          syncBoundsRef.current = syncContainerBounds;
-          popup.SetBounds = () => {
-            syncContainerBounds();
-          };
-          for (const delay of [60, 180, 380, 750, 1300]) {
-            timers.push(window.setTimeout(syncContainerBounds, delay));
-          }
-          if (typeof ResizeObserver !== "undefined" && hostRef.current) {
-            resizeObs = new ResizeObserver(syncContainerBounds);
-            resizeObs.observe(hostRef.current);
-          }
-        }
-
-        setDirectPopupReady(false);
-        setBrowserObj(created);
-        setInitError(null);
-
-        bindPopupEvents(popup, created);
-        created.LoadURL?.(startUrl);
-        persistCurrentPage(startUrl, pageTitleRef.current);
       } catch (e: any) {
         if (!disposed) {
           setInitError(e?.message || sRef.current.errEmbeddedBrowserInit);
@@ -1076,7 +1246,7 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
       syncBoundsRef.current = null;
       setDirectPopupReady(false);
     };
-  }, [loadKey, compact, fitMode, persistCurrentPage]);
+  }, [hasActivated, loadKey, retryNonce, compact, fitMode, persistCurrentPage, setInitError]);
 
   // Apply zoom/fit CSS and AdBlock live whenever zoomPct, fitMode, or adblock changes
   useEffect(() => {
@@ -1285,9 +1455,9 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
   };
 
   const navTarget = () => browserRef.current || popupRef.current;
-  const BrowserViewComponent = SteamBrowserContainer;
+  const BrowserViewComponent = browserContainerComp || getSteamBrowserContainer();
 
-  if (initError || (!compact && !BrowserViewComponent)) {
+  if (initError || (!compact && !directPopupReady && browserObj && !BrowserViewComponent)) {
     return (
       <div style={{ display: "flex", flexDirection: "column", gap: "8px", padding: "8px 0" }}>
         {headerLeft}
@@ -1295,6 +1465,17 @@ export const EmbeddedBrowser: FC<EmbeddedBrowserProps> = ({
           {initError || s.errBrowserContainerShort}
         </div>
         <Focusable flow-children="horizontal" style={{ display: "flex", gap: "6px" }}>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <DialogButton
+              onClick={() => {
+                setInitError(null);
+                setRetryNonce((n) => n + 1);
+              }}
+              style={{ width: "100%", minWidth: 0, padding: "6px 6px", fontSize: "11px" }}
+            >
+              {s.retryBtn}
+            </DialogButton>
+          </div>
           {compact ? (
             <div style={{ flex: 1, minWidth: 0 }}>
               <DialogButton
